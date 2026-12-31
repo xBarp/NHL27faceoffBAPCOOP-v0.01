@@ -1,5 +1,5 @@
 <div align="center">
-
+THIS IS A WORK IN PROGRESS OF BE A PRO ONLINE BASED ON THE ORIGINAL FACEOFF NHL27 BUILD. ALL CREDIT FOR THE ORIGINAL GOES TO FACEOFF AND PUCK PEAK
 [![Faceoff: NHL 27 on your PC. DLSS 5, frame generation up to 4x (RTX 50), up to 4K, and an fps limit of 60, 120, 144 or off. Brought to you by PuckPeak.com](docs/hero.png)](../../releases/latest)
 
 # 🏒 FACEOFF: NHL 27 on PC
