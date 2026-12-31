@@ -1,6 +1,9 @@
 # Fallback for Faceoff: starts NHL 27 with the build Faceoff last picked (builds\<id>, newest if none) and that
 # build's cfgGlobal.json. Saves and shader cache stay in this folder. Saves the game folder in game_path.txt. Log: play_log.txt, the run before it: play_log_previous.txt.
-param([string]$GamePath = "")
+param(
+	[string]$GamePath = "",
+	[switch]$ControllerDebug
+)
 
 $ErrorActionPreference = "Stop"
 $here  = $PSScriptRoot
@@ -70,6 +73,11 @@ foreach ($name in "cfgGlobal.json", "cfgPPSA34063.json") {
 	if ($emu.extra_args) {
 		$arguments += $emu.extra_args
 	}
+}
+
+if ($ControllerDebug) {
+	[Environment]::SetEnvironmentVariable("KYTY_DBG_CONTROLLERS", "1", "Process")
+	Write-Host "Controller diagnostics enabled (KYTY_DBG_CONTROLLERS=1)."
 }
 
 if (Test-Path -LiteralPath $log) {

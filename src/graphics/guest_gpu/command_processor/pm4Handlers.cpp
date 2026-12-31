@@ -2271,6 +2271,11 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 		}
 
 		if (cmd_offset >= Pm4::SH_NUM) {
+			const auto* table = indirect_buffer - static_cast<size_t>(i) * 2u;
+			if (RecoverIndirectShTable(cp, indirect_buffer, i, indirect_num_dw, indirect_address, buffer)) {
+				NoteEmptyIndirectShEntry(table, i, indirect_num_dw, indirect_address);
+				continue;
+			}
 			EXIT("unsupported indirect SH register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
 			     "), value = 0x%08" PRIx32 "\n",
 			     cmd_offset, raw_cmd_offset, value);

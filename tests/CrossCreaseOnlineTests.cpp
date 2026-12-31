@@ -21,6 +21,8 @@
 #include "libs/crosscreaseOnline.h"
 #include "libs/httpBody.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -79,6 +82,18 @@ void SetConfig(const std::string& path) {
 	_putenv_s("CROSSCREASE_ONLINE_CONFIG", path.c_str());
 #else
 	setenv("CROSSCREASE_ONLINE_CONFIG", path.c_str(), 1);
+#endif
+}
+
+void SetDiagnosticEnv(const char* name, const std::string& value) {
+#if defined(_WIN32)
+	_putenv_s(name, value.c_str());
+#else
+	if (value.empty()) {
+		unsetenv(name);
+	} else {
+		setenv(name, value.c_str(), 1);
+	}
 #endif
 }
 
@@ -225,6 +240,7 @@ void BadGateway() {
 
 // A request goes to the gateway as plain HTTP with the original host in X-CrossCrease-*; chunks are joined.
 void Gateway() {
+	std::filesystem::remove(Folder() / "trace.log");
 #if defined(_WIN32)
 	WSADATA data {};
 	WSAStartup(MAKEWORD(2, 2), &data);
@@ -263,7 +279,7 @@ void Gateway() {
 	Use("gateway", Settings(R"(,"block_unlisted_hosts":true)", "127.0.0.1:" + std::to_string(ntohs(at.sin_port))));
 	Online::HttpExchange x;
 	x.method  = "POST";
-	x.url     = "https://a.ea.com/path?q=1";
+	x.url     = "https://a.ea.com/path?token=s3cr3tk3y";
 	x.body    = "body";
 	x.headers = {{"Host", "evil"}, {"Content-Length", "999"}, {"Authorization", "t"}};
 	Online::HttpPerform(&x);
@@ -272,7 +288,8 @@ void Gateway() {
 	Check(x.response_headers.find("Content-Length: 5\r\n\r\n") != std::string::npos &&
 	          x.response_headers.find("chunked") == std::string::npos,
 	      "the headers for the game");
-	Check(request.rfind("POST /path?q=1 HTTP/1.1\r\nHost: a.ea.com\r\n", 0) == 0, "the request line and the host");
+	Check(request.rfind("POST /path?token=s3cr3tk3y HTTP/1.1\r\nHost: a.ea.com\r\n", 0) == 0,
+	      "the request line and the host");
 	Check(request.find("X-CrossCrease-Scheme: https\r\n") != std::string::npos &&
 	          request.find("X-CrossCrease-Host: a.ea.com\r\n") != std::string::npos &&
 	          request.find("X-CrossCrease-Port: 443\r\n") != std::string::npos,
@@ -280,6 +297,12 @@ void Gateway() {
 	Check(request.find("evil") == std::string::npos && request.find("999") == std::string::npos &&
 	          request.find("Authorization: t\r\n") != std::string::npos && request.find("Content-Length: 4\r\n") != std::string::npos,
 	      "the game's headers");
+	std::ifstream trace_file(Folder() / "trace.log", std::ios::binary);
+	const std::string trace_text((std::istreambuf_iterator<char>(trace_file)),
+	                             std::istreambuf_iterator<char>());
+	Check(trace_text.find("Authorization: t") == std::string::npos &&
+	          trace_text.find("s3cr3tk3y") == std::string::npos,
+	      "the trace redacts header values and URL paths");
 
 	Online::HttpExchange refused;
 	refused.method             = "GET";
@@ -294,7 +317,7 @@ void Gateway() {
 	Check(refused.error != Online::HttpExchange::Error::None, "no server: an error, no answer");
 }
 
-// The trace holds names, addresses and sizes only: never the sign-in code.
+// Legacy traces redact endpoint identifiers and never include the sign-in code.
 void TraceHasNoSecret() {
 	std::filesystem::remove(Folder() / "trace.log");
 	Use("secret", Settings(R"(,"block_unlisted_hosts":true,"online_id":"Tester","account_id":7,"auth_code":"Tester:s3cr3tk3y")"));
@@ -308,10 +331,72 @@ void TraceHasNoSecret() {
 	Online::TraceClosed(140);
 	std::ifstream     file(Folder() / "trace.log", std::ios::binary);
 	const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-	Check(text.find("dns accounts.ea.com -> mapped") != std::string::npos, "the trace has the name");
+	Check(text.find("dns name=") != std::string::npos, "the trace has the redacted DNS identifier");
+	Check(text.find("accounts.ea.com") == std::string::npos, "the trace redacts the DNS name");
 	Check(text.find("TLS alert level=2 code=48") != std::string::npos, "the trace has the TLS alert");
 	Check(text.find("the server closed") != std::string::npos, "the trace says who closed");
 	Check(text.find("s3cr3tk3y") == std::string::npos, "the trace has no sign-in code");
+}
+
+void DiagnosticsDisabled() {
+	const auto path = (Folder() / "diagnostics-disabled.jsonl").string();
+	std::filesystem::remove(path);
+	SetDiagnosticEnv("CROSSCREASE_NETWORK_DIAGNOSTICS", "0");
+	SetDiagnosticEnv("CROSSCREASE_NETWORK_DIAGNOSTICS_FILE", path);
+	Check(!Online::NetworkDiagnosticsEnabled(), "diagnostics are disabled unless explicitly enabled");
+	Online::NetworkDiagnosticEvent event;
+	event.api = "test";
+	Online::TraceNetworkEvent(event);
+	Check(!std::filesystem::exists(path), "disabled diagnostics do not create a log");
+}
+
+void DiagnosticsEnabled() {
+	const auto path = (Folder() / "diagnostics-enabled.jsonl").string();
+	std::filesystem::remove(path);
+	SetDiagnosticEnv("CROSSCREASE_NETWORK_DIAGNOSTICS", "1");
+	SetDiagnosticEnv("CROSSCREASE_NETWORK_DIAGNOSTICS_FILE", path);
+	SetDiagnosticEnv("CROSSCREASE_NETWORK_DIAGNOSTICS_RUN_ID", "p1-test");
+	SetDiagnosticEnv("CROSSCREASE_NETWORK_DIAGNOSTICS_ROLE", "player1");
+	Check(Online::NetworkDiagnosticsEnabled(), "diagnostics can be explicitly enabled");
+	const uint32_t peer_tag = Online::RedactNetworkIdentifier("peer", "private-peer-id");
+	Check(peer_tag != 0 &&
+	          peer_tag == Online::RedactNetworkIdentifier("peer", "private-peer-id"),
+	      "redaction tags are stable within the process");
+	for (int i = 0; i < 64; i++) {
+		Online::NetworkDiagnosticEvent event;
+		event.layer = i == 0 ? "guest" : "host";
+		event.api = "test-socket";
+		event.phase = "complete";
+		event.call_id = 14;
+		event.local_port = 30000;
+		event.peer_port = 3658;
+		event.peer_tag = peer_tag;
+		event.bytes = static_cast<uint64_t>(i);
+		Check(Online::TraceNetworkEvent(event) == static_cast<uint64_t>(i + 1),
+		      "diagnostic events receive ordered sequence numbers");
+	}
+	std::ifstream file(path, std::ios::binary);
+	std::string line;
+	uint64_t expected_sequence = 1;
+	bool fields_ok = true;
+	while (std::getline(file, line)) {
+		try {
+			const auto event = nlohmann::json::parse(line);
+			fields_ok &= event.value("seq", uint64_t {}) == expected_sequence++;
+			fields_ok &= event.contains("utc_ms") && event.contains("mono_us") &&
+			             event.contains("thread") && event.value("role", "") == "player1" &&
+			             event.value("peer", 0u) == peer_tag;
+		} catch (const nlohmann::json::exception&) {
+			fields_ok = false;
+		}
+	}
+	Check(expected_sequence == 65 && fields_ok,
+	      "JSONL includes ordered timestamps, thread, role and redacted peer tag");
+	file.clear();
+	file.seekg(0);
+	const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	Check(text.find("private-peer-id") == std::string::npos,
+	      "diagnostics never write the raw peer identifier");
 }
 
 // A body in several pieces goes out once, whole, when the declared length is there (NHL 27's roster upload).
@@ -356,6 +441,8 @@ constexpr Case kCases[] = {{"offline", Offline},
                            {"bad-gateway", BadGateway},
                            {"gateway", Gateway},
                            {"trace", TraceHasNoSecret},
+                           {"diagnostics-disabled", DiagnosticsDisabled},
+                           {"diagnostics-enabled", DiagnosticsEnabled},
                            {"body-in-pieces", BodyInPieces}};
 
 } // namespace

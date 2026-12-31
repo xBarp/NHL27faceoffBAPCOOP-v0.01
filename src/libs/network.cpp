@@ -244,6 +244,7 @@ private:
 		std::string                                      pending_body; // sent so far, until content_length
 		std::shared_ptr<CrossCreaseOnline::HttpExchange> exchange;
 		std::shared_ptr<std::atomic<bool>>               exchange_done;
+		uint64_t                                         diagnostic_call_id = 0;
 		std::string                                      response_body;
 		size_t                                           read_offset = 0;
 	};
@@ -722,6 +723,8 @@ int Network::HttpSend(Id req_id, const void* post_data, size_t size, bool* nonbl
 		auto exchange    = std::make_shared<CrossCreaseOnline::HttpExchange>();
 		exchange->method = request.method;
 		exchange->url    = url;
+		exchange->diagnostic_request_id = CrossCreaseOnline::CurrentNetworkDiagnosticCallId();
+		request.diagnostic_call_id = exchange->diagnostic_request_id;
 		bool has_agent   = false;
 		for (const auto& h: request.headers) {
 			exchange->headers.emplace_back(h.name, h.value);
@@ -737,7 +740,10 @@ int Network::HttpSend(Id req_id, const void* post_data, size_t size, bool* nonbl
 		request.exchange             = exchange;
 		request.exchange_done        = done;
 		std::thread([exchange, done] {
+			const auto previous_call_id = CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(
+			    exchange->diagnostic_request_id);
 			CrossCreaseOnline::HttpPerform(exchange.get());
+			CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(previous_call_id);
 			done->store(true, std::memory_order_release);
 		}).detach();
 	}
@@ -1113,6 +1119,61 @@ static int SetGuestSocketError(int error) {
 	return -1;
 }
 
+static int NativeSocketPort(NativeSocket socket, bool peer) {
+	const int saved_errno = errno;
+#if defined(_WIN32)
+	const int saved_wsa_error = WSAGetLastError();
+#endif
+	sockaddr_storage address {};
+	SocketLength length = sizeof(address);
+	const int result = peer
+	                       ? ::getpeername(socket, reinterpret_cast<sockaddr*>(&address), &length)
+	                       : ::getsockname(socket, reinterpret_cast<sockaddr*>(&address), &length);
+	int port = -1;
+	if (result == 0 && address.ss_family == AF_INET) {
+		port = ntohs(reinterpret_cast<const sockaddr_in&>(address).sin_port);
+		if (port == 0) {
+			port = -1;
+		}
+	}
+	errno = saved_errno;
+#if defined(_WIN32)
+	WSASetLastError(saved_wsa_error);
+#endif
+	return port;
+}
+
+static void TraceHostNetworkEvent(const char* api, const char* phase, int socket, int64_t result,
+                                 int host_error, int local_port, int peer_port,
+                                 int virtual_port = -1, int family = -1, int type = -1,
+                                 int protocol = -1, uint64_t bytes = 0, uint32_t events = 0,
+                                 int option_level = -1, int option_name = -1,
+                                 int option_length = -1) {
+	if (!CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+		return;
+	}
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.layer        = "host";
+	event.api          = api;
+	event.phase        = phase;
+	event.call_id      = CrossCreaseOnline::CurrentNetworkDiagnosticCallId();
+	event.socket       = socket;
+	event.family       = family;
+	event.type         = type;
+	event.protocol     = protocol;
+	event.option_level = option_level;
+	event.option_name = option_name;
+	event.option_length = option_length;
+	event.local_port   = local_port;
+	event.peer_port    = peer_port;
+	event.virtual_port = virtual_port;
+	event.result       = result;
+	event.host_error   = host_error;
+	event.bytes        = bytes;
+	event.events       = events;
+	CrossCreaseOnline::TraceNetworkEvent(event);
+}
+
 static int ConvertHostSocketError(int error) {
 	if (error == 0) {
 		return 0;
@@ -1194,10 +1255,13 @@ static int ConvertHostSocketError(int error) {
 
 static int SetHostSocketError() {
 #if defined(_WIN32)
-	return SetGuestSocketError(ConvertHostSocketError(WSAGetLastError()));
+	const int host_error = WSAGetLastError();
 #else
-	return SetGuestSocketError(ConvertHostSocketError(errno));
+	const int host_error = errno;
 #endif
+	const int guest_error = ConvertHostSocketError(host_error);
+	TraceHostNetworkEvent("socket", "host_error", -1, -1, host_error, -1, -1);
+	return SetGuestSocketError(guest_error);
 }
 
 static int ConvertFamily(int family) {
@@ -1523,10 +1587,13 @@ int KYTY_SYSV_ABI NetTerm() {
 int KYTY_SYSV_ABI NetPoolCreate(const char* name, int size, int flags) {
 	PRINT_NAME();
 
-	LOGF("\t name = %s\n"
+	LOGF("\t name_tag = %u\n"
 	     "\t size = %d\n"
 	     "\t flags = %d\n",
-	     name, size, flags);
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("network-pool", name != nullptr ? name : "")
+	         : 0,
+	     size, flags);
 
 	EXIT_IF(g_net == nullptr);
 
@@ -1557,10 +1624,13 @@ int KYTY_SYSV_ABI NetPoolDestroy(int memid) {
 int KYTY_SYSV_ABI NetResolverCreate(const char* name, int memid, int flags) {
 	PRINT_NAME();
 
-	LOGF("\t name  = %s\n"
+	LOGF("\t name_tag = %u\n"
 	     "\t memid = %d\n"
 	     "\t flags = %d\n",
-	     name != nullptr ? name : "<null>", memid, flags);
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("resolver-name", name != nullptr ? name : "")
+	         : 0,
+	     memid, flags);
 
 	if (name == nullptr || flags != 0) {
 		return NET_ERROR_EINVAL;
@@ -1722,7 +1792,10 @@ int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
 		return NET_ERROR_EAFNOSUPPORT;
 	}
 
-	LOGF("\t src = %.46s\n", src);
+	LOGF("\t address_tag = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("inet-address", src)
+	         : 0);
 
 #if defined(_WIN32)
 	const int result = ::InetPtonA(host_family, src, dst);
@@ -1865,6 +1938,7 @@ int KYTY_SYSV_ABI EpollControl(int eid, int op, int id, const NetEpollEvent* eve
 }
 
 int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int timeout) {
+	TraceHostNetworkEvent("EpollWait", "begin", eid, 0, 0, -1, -1);
 	if (events == nullptr) {
 		return SetGuestSocketError(Posix::POSIX_EFAULT);
 	}
@@ -1964,13 +2038,16 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 	const int result = SelectSockets(host_nfds, &host_read, &host_write, &host_except,
 	                                 host_timeout_ptr, stream_reads);
 	if (result < 0) {
+		TraceHostNetworkEvent("EpollWait", "select_error", eid, -1, 0, -1, -1);
 		return SetHostSocketError();
 	}
 	if (result == 0) {
+		TraceHostNetworkEvent("EpollWait", "complete", eid, 0, 0, -1, -1);
 		return 0;
 	}
 
 	int count = 0;
+	uint32_t ready_events = 0;
 	for (const auto& registration: host_registrations) {
 		uint32_t ready = 0;
 		if ((registration.guest.event.events & EPOLL_IN) != 0 &&
@@ -1990,6 +2067,7 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 		if (ready == 0) {
 			continue;
 		}
+		ready_events |= ready;
 
 		auto& output    = events[count++];
 		output          = registration.guest.event;
@@ -2000,6 +2078,8 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 			break;
 		}
 	}
+	TraceHostNetworkEvent("EpollWait", "complete", eid, count, 0, -1, -1, -1, -1, -1, -1,
+	                      static_cast<uint64_t>(count), ready_events);
 	return count;
 }
 
@@ -2088,6 +2168,8 @@ int KYTY_SYSV_ABI Socket(int family, int type, int protocol) {
 		return -1;
 	}
 
+	TraceHostNetworkEvent("Socket", "complete", fd, fd, 0, -1, -1, -1, host_family,
+	                      p2p ? SOCK_DGRAM : type, protocol);
 	LOGF("\t fd = %d\n", fd);
 	return fd;
 }
@@ -2126,6 +2208,17 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 		}
 	}
 	CrossCreaseOnline::TraceSockaddr("bind", s, &host_addr);
+	const auto* bind_addr = reinterpret_cast<const sockaddr_in*>(&host_addr);
+	int local_port = host_addr.ss_family == AF_INET ? ntohs(bind_addr->sin_port) : -1;
+	int virtual_port = -1;
+	if (state.p2p && addrlen >= 10) {
+		uint16_t guest_virtual_port = 0;
+		std::memcpy(&guest_virtual_port, static_cast<const uint8_t*>(addr) + 8,
+		            sizeof(guest_virtual_port));
+		virtual_port = ntohs(guest_virtual_port);
+	}
+	TraceHostNetworkEvent("Bind", "attempt", s, 0, 0, local_port, -1, virtual_port, host_addr.ss_family,
+	                      state.transport->type, 0);
 
 	if (state.p2p) {
 		if (addrlen < 16) {
@@ -2185,6 +2278,8 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 		endpoint.virtual_port = virtual_port;
 		LOGF("\t UDPP2P bound UDP port=%u virtual port=%u\n", ntohs(endpoint.port),
 		     ntohs(endpoint.virtual_port));
+		TraceHostNetworkEvent("Bind", "complete", s, 0, 0, ntohs(endpoint.port), -1,
+		                      ntohs(endpoint.virtual_port), host_addr.ss_family, SOCK_DGRAM, 0);
 		return 0;
 	}
 
@@ -2192,6 +2287,8 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 		return SetHostSocketError();
 	}
 
+	TraceHostNetworkEvent("Bind", "complete", s, 0, 0, local_port, -1, -1,
+	                      host_addr.ss_family, state.transport->type, 0);
 	return 0;
 }
 
@@ -2242,10 +2339,23 @@ int KYTY_SYSV_ABI Connect(int s, const void* addr, uint32_t addrlen) {
 		}
 	}
 
+	const auto* peer_addr = reinterpret_cast<const sockaddr_in*>(&host_addr);
+	const int peer_port = host_addr.ss_family == AF_INET ? ntohs(peer_addr->sin_port) : -1;
+	const int local_port = CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	                           ? NativeSocketPort(socket, false)
+	                           : -1;
+	TraceHostNetworkEvent("Connect", "attempt", s, 0, 0, local_port, peer_port, -1,
+	                      host_addr.ss_family);
 	if (::connect(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen) != 0) {
 		return SetHostSocketError();
 	}
 
+	TraceHostNetworkEvent("Connect", "complete", s, 0, 0,
+	                      CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	                          ? NativeSocketPort(socket, false)
+	                          : -1,
+	                      peer_port, -1,
+	                      host_addr.ss_family);
 	return 0;
 }
 
@@ -2459,6 +2569,9 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 	if (!GetSocketBackend(s, &socket, &state)) {
 		return -1;
 	}
+	TraceHostNetworkEvent("Setsockopt", state.p2p ? "virtual_option" : "attempt", s, 0, 0,
+	                      -1, -1, -1, -1, state.transport->type, -1, 0, 0, level, optname,
+	                      static_cast<int>(std::min<uint32_t>(optlen, std::numeric_limits<int>::max())));
 	if (state.p2p) {
 		Common::LockGuard lock(g_socket_mutex);
 		auto&             slot = g_sockets[static_cast<size_t>(s)];
@@ -2580,8 +2693,16 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 
 	const auto host_len = static_cast<SocketIoLength>(
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
+	int peer_port = -1;
+	int local_port = -1;
 	int64_t result = 0;
 	if (addr == nullptr) {
+		if (CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+			local_port = NativeSocketPort(socket, false);
+			peer_port = NativeSocketPort(socket, true);
+		}
+		TraceHostNetworkEvent("Sendto", "attempt", s, 0, 0, local_port, peer_port, -1, -1, -1,
+		                      -1, len);
 		result = ::send(socket, static_cast<const char*>(buf), host_len, host_flags);
 		if (result < 0) {
 			const int failed = SetHostSocketError();
@@ -2595,6 +2716,14 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
+		if (host_addr.ss_family == AF_INET) {
+			peer_port = ntohs(reinterpret_cast<const sockaddr_in&>(host_addr).sin_port);
+		}
+		if (CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+			local_port = NativeSocketPort(socket, false);
+		}
+		TraceHostNetworkEvent("Sendto", "attempt", s, 0, 0, local_port, peer_port, -1,
+		                      host_addr.ss_family, -1, -1, len);
 		CrossCreaseOnline::TraceSockaddr("sendto", s, &host_addr);
 		result = ::sendto(socket, static_cast<const char*>(buf), host_len, host_flags,
 		                  reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
@@ -2603,6 +2732,8 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 		return SetHostSocketError();
 	}
 
+	TraceHostNetworkEvent("Sendto", "complete", s, result, 0, local_port, peer_port, -1, -1, -1,
+	                      -1, static_cast<uint64_t>(result));
 	return result;
 }
 
@@ -2734,6 +2865,12 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 
 	const auto host_len = static_cast<SocketIoLength>(
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
+	const int socket_type = state.transport->type;
+	const int local_port = CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	                           ? NativeSocketPort(socket, false)
+	                           : -1;
+	TraceHostNetworkEvent("Recvfrom", "attempt", s, 0, 0, local_port, -1, -1, -1,
+	                      socket_type, -1, len);
 	sockaddr_storage host_addr {};
 	SocketLength     host_addrlen = sizeof(host_addr);
 	int64_t          result       = 0;
@@ -2776,6 +2913,15 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		return -1;
 	}
 
+	int peer_port = -1;
+	if (host_addr.ss_family == AF_INET) {
+		peer_port = ntohs(reinterpret_cast<const sockaddr_in&>(host_addr).sin_port);
+	} else if (addr == nullptr && CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+		peer_port = NativeSocketPort(socket, true);
+	}
+	TraceHostNetworkEvent("Recvfrom", "complete", s, result, 0, local_port, peer_port, -1,
+	                      host_addr.ss_family, socket_type, -1,
+	                      static_cast<uint64_t>(result));
 	return result;
 }
 
@@ -3423,9 +3569,9 @@ int KYTY_SYSV_ABI HttpAddRequestHeader(int id, const char* name, const char* val
 
 	LOGF("\t id    = %d\n"
 	     "\t name  = %s\n"
-	     "\t value = %s\n"
+	     "\t value_length = %zu\n"
 	     "\t mode  = %u\n",
-	     id, name, value, mode);
+	     id, name != nullptr ? name : "(null)", value != nullptr ? std::strlen(value) : 0u, mode);
 
 	EXIT_NOT_IMPLEMENTED(mode != 0 && mode != 1);
 
@@ -3502,14 +3648,49 @@ int KYTY_SYSV_ABI HttpSendRequest(int request_id, const void* post_data, size_t 
 
 	EXIT_IF(g_net == nullptr);
 
+	const bool diagnostics = CrossCreaseOnline::NetworkDiagnosticsEnabled();
+	const uint64_t call_id = diagnostics ? CrossCreaseOnline::NextNetworkDiagnosticCallId() : 0;
+	const uint64_t previous_call_id =
+	    diagnostics ? CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(call_id) : 0;
+	const auto started = std::chrono::steady_clock::now();
+	if (diagnostics) {
+		CrossCreaseOnline::NetworkDiagnosticEvent event;
+		event.layer       = "guest";
+		event.api         = "HttpSendRequest";
+		event.phase       = "begin";
+		event.call_id     = call_id;
+		event.request_tag = CrossCreaseOnline::RedactNetworkIdentifier(
+		    "http-request", std::to_string(call_id));
+		event.bytes = size;
+		CrossCreaseOnline::TraceNetworkEvent(event);
+	}
+	int result = HTTP_ERROR_BEFORE_SEND;
 	for (;;) {
 		bool      nonblock = false;
-		const int result   = g_net->HttpSend(Network::Id(request_id), post_data, size, &nonblock);
+		result = g_net->HttpSend(Network::Id(request_id), post_data, size, &nonblock);
 		if (result != HTTP_ERROR_EAGAIN || nonblock) {
-			return result;
+			break;
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
+	if (diagnostics) {
+		CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(previous_call_id);
+		CrossCreaseOnline::NetworkDiagnosticEvent event;
+		event.layer       = "guest";
+		event.api         = "HttpSendRequest";
+		event.phase       = "complete";
+		event.call_id     = call_id;
+		event.result      = result;
+		event.guest_error = result < 0 ? result : 0;
+		event.bytes       = result > 0 ? static_cast<uint64_t>(result) : 0;
+		event.duration_us = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(
+		        std::chrono::steady_clock::now() - started).count());
+		event.request_tag = CrossCreaseOnline::RedactNetworkIdentifier(
+		    "http-request", std::to_string(call_id));
+		CrossCreaseOnline::TraceNetworkEvent(event);
+	}
+	return result;
 }
 
 int KYTY_SYSV_ABI HttpReadData(int request_id, void* data, size_t size) {
@@ -3698,11 +3879,15 @@ int KYTY_SYSV_ABI HttpCreateConnection(int tmpl_id, const char* server_name, con
 	PRINT_NAME();
 
 	LOGF("\t tmpl_id           = %d\n"
-	     "\t server_name       = %s\n"
+	     "\t server_name_tag   = %u\n"
 	     "\t scheme            = %s\n"
 	     "\t port              = %u\n"
 	     "\t enable_keep_alive = %d\n",
-	     tmpl_id, server_name, scheme, static_cast<unsigned>(port), enable_keep_alive);
+	     tmpl_id,
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-host", server_name != nullptr ? server_name : "")
+	         : 0,
+	     scheme, static_cast<unsigned>(port), enable_keep_alive);
 
 	EXIT_IF(g_net == nullptr);
 
@@ -3724,9 +3909,13 @@ int KYTY_SYSV_ABI HttpCreateConnectionWithURL(int tmpl_id, const char* url, int 
 	PRINT_NAME();
 
 	LOGF("\t tmpl_id           = %d\n"
-	     "\t url               = %s\n"
+	     "\t url_tag           = %u\n"
 	     "\t enable_keep_alive = %d\n",
-	     tmpl_id, url, enable_keep_alive);
+	     tmpl_id,
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri", url != nullptr ? url : "")
+	         : 0,
+	     enable_keep_alive);
 
 	EXIT_IF(g_net == nullptr);
 
@@ -3763,9 +3952,13 @@ int KYTY_SYSV_ABI HttpCreateRequest(int conn_id, int method, const char* path,
 
 	LOGF("\t conn_id        = %d\n"
 	     "\t method         = %d\n"
-	     "\t path           = %s\n"
+	     "\t path_tag       = %u\n"
 	     "\t content_length = %" PRIu64 "\n",
-	     conn_id, method, path, content_length);
+	     conn_id, method,
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri", path != nullptr ? path : "")
+	         : 0,
+	     content_length);
 
 	EXIT_IF(g_net == nullptr);
 
@@ -3793,9 +3986,13 @@ int KYTY_SYSV_ABI HttpCreateRequest2(int conn_id, const char* method, const char
 
 	LOGF("\t conn_id        = %d\n"
 	     "\t method         = %s\n"
-	     "\t path           = %s\n"
+	     "\t path_tag       = %u\n"
 	     "\t content_length = %" PRIu64 "\n",
-	     conn_id, method, path, content_length);
+	     conn_id, method,
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri", path != nullptr ? path : "")
+	         : 0,
+	     content_length);
 
 	EXIT_IF(g_net == nullptr);
 
@@ -3813,10 +4010,14 @@ int KYTY_SYSV_ABI HttpCreateRequestWithURL2(int conn_id, const char* method, con
 	PRINT_NAME();
 
 	LOGF("\t conn_id        = %d\n"
-	     "\t url            = %s\n"
+	     "\t url_tag        = %u\n"
 	     "\t method         = %s\n"
 	     "\t content_length = %" PRIu64 "\n",
-	     conn_id, url, method, content_length);
+	     conn_id,
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri", url != nullptr ? url : "")
+	         : 0,
+	     method, content_length);
 
 	EXIT_IF(g_net == nullptr);
 

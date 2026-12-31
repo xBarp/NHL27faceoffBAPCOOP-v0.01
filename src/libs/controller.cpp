@@ -254,6 +254,38 @@ static void TracePlayer(const char* action, int player, int host_id) {
 	}
 }
 
+static void TracePadRequest(const char* action, int user_id, int player, int type, int index,
+                            int result) {
+	if (TraceControllers()) {
+		std::printf("Controller: %s request user=%d Player%d type=%d index=%d result=%d\n", action,
+		            user_id, player + 1, type, index, result);
+		std::fflush(stdout);
+	}
+}
+
+static void TracePadRead(const char* api, int handle, const ControllerState& state) {
+	if (!TraceControllers()) {
+		return;
+	}
+	const int player = handle - PAD_HANDLE;
+	if (player < 0 || player >= Config::MAX_PLAYERS) {
+		return;
+	}
+
+	static std::array<std::atomic<uint64_t>, Config::MAX_PLAYERS> samples {};
+	static std::array<std::atomic<uint32_t>, Config::MAX_PLAYERS> last_buttons {};
+	static std::array<std::atomic<bool>, Config::MAX_PLAYERS>     has_state {};
+
+	const auto count = samples[player].fetch_add(1, std::memory_order_relaxed) + 1;
+	const bool first = !has_state[player].exchange(true, std::memory_order_relaxed);
+	const auto last  = last_buttons[player].exchange(state.buttons, std::memory_order_relaxed);
+	if (first || last != state.buttons || count % 600 == 0) {
+		std::printf("Controller: %s Player%d handle=%d samples=%llu buttons=0x%08x\n", api, player + 1,
+		            handle, static_cast<unsigned long long>(count), static_cast<unsigned int>(state.buttons));
+		std::fflush(stdout);
+	}
+}
+
 static int PlayerIndexForPadId(int id) {
 	Common::LockGuard lock(g_router_mutex);
 	for (const auto& [pad, player]: g_pad_players) {
@@ -1512,10 +1544,11 @@ int KYTY_SYSV_ABI PadOpen(int user_id, int type, int index, const void* param) {
 	const int slot   = PadSlotForUser(user_id);
 	const int result = g_players[slot]->OpenPort(PadOpenArgsAreValid(user_id, type, index) ||
 	                                             g_players[slot]->PadOpenArgsAreValid(user_id, type, index));
-	if (result == PAD_HANDLE) {
+	TracePadRequest("open", user_id, slot, type, index, result);
+	if (result == slot + 1) {
 		TracePlayer("opened", slot, GetPlayerControllerIdForUser(user_id));
 	}
-	return result == PAD_HANDLE ? slot + 1 : result;
+	return result;
 }
 
 int KYTY_SYSV_ABI PadGetHandle(int user_id, int type, int index) {
@@ -1535,7 +1568,8 @@ int KYTY_SYSV_ABI PadGetHandle(int user_id, int type, int index) {
 	const int slot   = PadSlotForUser(user_id);
 	const int result = g_players[slot]->GetPortHandle(PadOpenArgsAreValid(user_id, type, index) ||
 	                                                  g_players[slot]->PadOpenArgsAreValid(user_id, type, index));
-	return result == PAD_HANDLE ? slot + 1 : result;
+	TracePadRequest("get_handle", user_id, slot, type, index, result);
+	return result;
 }
 
 int KYTY_SYSV_ABI PadClose(int handle) {
@@ -1645,6 +1679,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	TracePadRead("PadReadState", handle, state);
 
 	pad_fill_data(data, state, connected, connected_count);
 
@@ -1679,6 +1714,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	}
 
 	for (int i = 0; i < ret_num; i++) {
+		TracePadRead("PadRead", handle, states[i]);
 		pad_fill_data(&data[i], states[i], connected, connected_count);
 	}
 

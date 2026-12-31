@@ -89,22 +89,89 @@ static int FinishSocketCall(int result) {
 	return FinishNetCall(result < 0 ? PosixToNetError(*Posix::GetErrorAddr()) : result);
 }
 
-int KYTY_SYSV_ABI NetSocket(const char* name, int family, int type, int protocol) {
-	LOGF("\t name = %s\n", name != nullptr ? name : "<null>");
+template<typename Call>
+static int TraceNetworkApiCall(const char* api, CrossCreaseOnline::NetworkDiagnosticEvent event,
+                               Call&& call) {
+	if (!CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+		return call();
+	}
+	const uint64_t call_id = CrossCreaseOnline::NextNetworkDiagnosticCallId();
+	event.layer            = "guest";
+	event.api              = api;
+	event.phase            = "begin";
+	event.call_id          = call_id;
+	CrossCreaseOnline::TraceNetworkEvent(event);
+	const uint64_t previous_call_id =
+	    CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(call_id);
+	const auto started = std::chrono::steady_clock::now();
+	const int result = call();
+	CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(previous_call_id);
+	event.phase       = "complete";
+	event.result      = result;
+	if (std::strcmp(api, "NetSocket") == 0 && result >= 0) {
+		event.socket = result;
+	}
+	event.guest_error = result < 0 ? *GetNetErrorAddr() : 0;
+	event.bytes       = result > 0 ? static_cast<uint64_t>(result) : 0;
+	event.duration_us = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::microseconds>(
+	        std::chrono::steady_clock::now() - started).count());
+	CrossCreaseOnline::TraceNetworkEvent(event);
+	return result;
+}
 
-	return FinishSocketCall(Net::Socket(family, type, protocol));
+static void TraceHttpGuestEvent(const char* api, const char* phase, uint64_t call_id,
+                                const std::string& url, int result, uint64_t bytes) {
+	if (!CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+		return;
+	}
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.layer       = "guest";
+	event.api         = api;
+	event.phase       = phase;
+	event.call_id     = call_id;
+	event.result      = result;
+	event.bytes       = bytes;
+	event.request_tag = CrossCreaseOnline::RedactNetworkIdentifier(
+	    "http-request", std::to_string(call_id));
+	event.peer_tag = CrossCreaseOnline::RedactNetworkIdentifier("http-route", url);
+	CrossCreaseOnline::TraceNetworkEvent(event);
+}
+
+int KYTY_SYSV_ABI NetSocket(const char* name, int family, int type, int protocol) {
+	LOGF("\t name_tag = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("socket-name", name != nullptr ? name : "")
+	         : 0);
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.family   = family;
+	event.type     = type;
+	event.protocol = protocol;
+	return TraceNetworkApiCall("NetSocket", event,
+	                           [&] { return FinishSocketCall(Net::Socket(family, type, protocol)); });
 }
 
 int KYTY_SYSV_ABI NetAccept(int s, void* addr, uint32_t* addrlen) {
-	return FinishSocketCall(Net::Accept(s, addr, addrlen));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	return TraceNetworkApiCall("NetAccept", event, [&] {
+		return FinishSocketCall(Net::Accept(s, addr, addrlen));
+	});
 }
 
 int KYTY_SYSV_ABI NetBind(int s, const void* addr, uint32_t addrlen) {
-	return FinishSocketCall(Net::Bind(s, addr, addrlen));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	return TraceNetworkApiCall("NetBind", event,
+	                           [&] { return FinishSocketCall(Net::Bind(s, addr, addrlen)); });
 }
 
 int KYTY_SYSV_ABI NetConnect(int s, const void* addr, uint32_t addrlen) {
-	return FinishSocketCall(Net::Connect(s, addr, addrlen));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	return TraceNetworkApiCall("NetConnect", event, [&] {
+		return FinishSocketCall(Net::Connect(s, addr, addrlen));
+	});
 }
 
 int KYTY_SYSV_ABI NetListen(int s, int backlog) {
@@ -184,7 +251,17 @@ int KYTY_SYSV_ABI NetEpollControl(int eid, int op, int id, const Net::NetEpollEv
 }
 
 int KYTY_SYSV_ABI NetEpollWait(int eid, Net::NetEpollEvent* events, int maxevents, int timeout) {
-	return FinishSocketCall(Net::EpollWait(eid, events, maxevents, timeout));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = eid;
+	return TraceNetworkApiCall("NetEpollWait", event, [&] {
+		const int result = FinishSocketCall(Net::EpollWait(eid, events, maxevents, timeout));
+		if (result > 0 && events != nullptr) {
+			for (int i = 0; i < result; i++) {
+				event.events |= events[i].events;
+			}
+		}
+		return result;
+	});
 }
 
 int KYTY_SYSV_ABI NetEpollDestroy(int eid) {
@@ -201,29 +278,55 @@ int KYTY_SYSV_ABI NetGetsockopt(int s, int level, int optname, void* optval, uin
 
 int KYTY_SYSV_ABI NetSetsockopt(int s, int level, int optname, const void* optval,
                                 uint32_t optlen) {
-	return FinishSocketCall(Net::Setsockopt(s, level, optname, optval, optlen));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket        = s;
+	event.option_level  = level;
+	event.option_name   = optname;
+	event.option_length = static_cast<int>(std::min<uint32_t>(optlen, std::numeric_limits<int>::max()));
+	return TraceNetworkApiCall("NetSetsockopt", event, [&] {
+		return FinishSocketCall(Net::Setsockopt(s, level, optname, optval, optlen));
+	});
 }
 
 int KYTY_SYSV_ABI NetSendto(int s, const void* buf, size_t len, int flags, const void* addr,
                          uint32_t addrlen) {
 	const auto size = std::min<size_t>(len, std::numeric_limits<int>::max());
-	return FinishSocketCall(
-	    static_cast<int>(Net::Sendto(s, buf, size, flags | 0x20000, addr, addrlen)));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	event.bytes  = size;
+	return TraceNetworkApiCall("NetSendto", event, [&] {
+		return FinishSocketCall(
+		    static_cast<int>(Net::Sendto(s, buf, size, flags | 0x20000, addr, addrlen)));
+	});
 }
 
 int KYTY_SYSV_ABI NetSend(int s, const void* buf, size_t len, int flags) {
-	return NetSendto(s, buf, len, flags, nullptr, 0);
+	const auto size = std::min<size_t>(len, std::numeric_limits<int>::max());
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	event.bytes  = size;
+	return TraceNetworkApiCall("NetSend", event, [&] { return NetSendto(s, buf, len, flags, nullptr, 0); });
 }
 
 int KYTY_SYSV_ABI NetRecv(int s, void* buf, size_t len, int flags) {
 	const auto size = std::min<size_t>(len, std::numeric_limits<int>::max());
-	return FinishSocketCall(static_cast<int>(Net::Recv(s, buf, size, flags)));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	event.bytes  = size;
+	return TraceNetworkApiCall("NetRecv", event, [&] {
+		return FinishSocketCall(static_cast<int>(Net::Recv(s, buf, size, flags)));
+	});
 }
 
 int KYTY_SYSV_ABI NetRecvfrom(int s, void* buf, size_t len, int flags, void* addr,
                                uint32_t* addrlen) {
 	const auto size = std::min<size_t>(len, std::numeric_limits<int>::max());
-	return FinishSocketCall(static_cast<int>(Net::Recvfrom(s, buf, size, flags, addr, addrlen)));
+	CrossCreaseOnline::NetworkDiagnosticEvent event;
+	event.socket = s;
+	event.bytes  = size;
+	return TraceNetworkApiCall("NetRecvfrom", event, [&] {
+		return FinishSocketCall(static_cast<int>(Net::Recvfrom(s, buf, size, flags, addr, addrlen)));
+	});
 }
 
 uint32_t KYTY_SYSV_ABI NetHtonl(uint32_t host32) {
@@ -383,7 +486,10 @@ static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_ur
 	PRINT_NAME();
 
 	LOGF("\t out     = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(out));
-	LOGF("\t src_url = %s\n", src_url != nullptr ? src_url : "(null)");
+	LOGF("\t src_url_tag = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri", src_url != nullptr ? src_url : "")
+	         : 0);
 	LOGF("\t pool    = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(pool));
 	LOGF("\t require = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(require));
 	LOGF("\t prepare = %" PRIu64 "\n", static_cast<uint64_t>(prepare));
@@ -576,7 +682,10 @@ static int KYTY_SYSV_ABI HttpUriEscape(char* out, size_t* require, size_t prepar
 	LOGF("\t out     = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(out));
 	LOGF("\t require = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(require));
 	LOGF("\t prepare = %" PRIu64 "\n", static_cast<uint64_t>(prepare));
-	LOGF("\t in      = %s\n", in != nullptr ? in : "(null)");
+	LOGF("\t input_tag = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri-component", in != nullptr ? in : "")
+	         : 0);
 
 	if (in == nullptr) {
 		return HTTP_ERROR_INVALID_VALUE;
@@ -833,6 +942,7 @@ struct Http2Request {
 	size_t                                           read_offset  = 0;
 	int                                              async_result = HTTP2_ERROR_BEFORE_SEND;
 	int                                              async_event  = 0;
+	uint64_t                                         diagnostic_call_id = 0;
 	Http2Options                                     options;
 	// CrossCrease online: request in flight through the CrossCrease HTTP gateway.
 	std::shared_ptr<CrossCreaseOnline::HttpExchange> exchange;
@@ -900,7 +1010,7 @@ static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* u
 	PRINT_NAME();
 
 	LOGF("\t lib_http2_ctx_id   = %d\n", lib_http2_ctx_id);
-	LOGF("\t user_agent         = %s\n", user_agent != nullptr ? user_agent : "(null)");
+	LOGF("\t user_agent_length  = %zu\n", user_agent != nullptr ? std::strlen(user_agent) : 0u);
 	LOGF("\t http_ver           = %d\n", http_ver);
 	LOGF("\t is_auto_proxy_conf = %d\n", is_auto_proxy_conf);
 
@@ -975,7 +1085,10 @@ static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* meth
 
 	LOGF("\t tmpl_id        = %d\n", tmpl_id);
 	LOGF("\t method         = %s\n", method != nullptr ? method : "(null)");
-	LOGF("\t url            = %s\n", url != nullptr ? url : "(null)");
+	LOGF("\t url_tag         = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("http-uri", url != nullptr ? url : "")
+	         : 0);
 	LOGF("\t content_length = %" PRIu64 "\n", content_length);
 
 	if (method == nullptr || url == nullptr) {
@@ -998,7 +1111,7 @@ static int KYTY_SYSV_ABI Http2AddRequestHeader(int id, const char* name, const c
 
 	LOGF("\t id    = %d\n", id);
 	LOGF("\t name  = %s\n", name != nullptr ? name : "(null)");
-	LOGF("\t value = %s\n", value != nullptr ? value : "(null)");
+	LOGF("\t value_length = %zu\n", value != nullptr ? std::strlen(value) : 0u);
 	LOGF("\t mode  = %" PRIu32 "\n", mode);
 
 	if (name == nullptr || value == nullptr) {
@@ -1258,6 +1371,7 @@ static bool Http2StartExchange(Http2Request* request, const void* post_data, siz
 	auto exchange    = std::make_shared<CrossCreaseOnline::HttpExchange>();
 	exchange->method = request->method;
 	exchange->url    = request->url;
+	exchange->diagnostic_request_id = request->diagnostic_call_id;
 	exchange->headers = request->headers;
 	auto tmpl         = g_http2_templates.find(request->tmpl_id);
 	if (tmpl != g_http2_templates.end() && !tmpl->second.user_agent.empty()) {
@@ -1271,7 +1385,10 @@ static bool Http2StartExchange(Http2Request* request, const void* post_data, siz
 	request->exchange_done  = done;
 	request->send_result    = HTTP2_ERROR_BEFORE_SEND;
 	std::thread([exchange, done, on_done = std::move(on_done)] {
+		const auto previous_call_id =
+		    CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(exchange->diagnostic_request_id);
 		CrossCreaseOnline::HttpPerform(exchange.get());
+		CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(previous_call_id);
 		done->store(true, std::memory_order_release);
 		if (on_done) {
 			on_done();
@@ -1318,12 +1435,30 @@ static int KYTY_SYSV_ABI Http2SendRequest(int req_id, const void* post_data, siz
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	const bool diagnostics = CrossCreaseOnline::NetworkDiagnosticsEnabled();
+	if (diagnostics) {
+		request->second.diagnostic_call_id = CrossCreaseOnline::NextNetworkDiagnosticCallId();
+		LibNet::TraceHttpGuestEvent("Http2SendRequest", "begin",
+		                            request->second.diagnostic_call_id, request->second.url, 0,
+		                            size);
+	}
 	if (Http2StartExchange(&request->second, post_data, size, nullptr)) {
 		Http2CollectExchange(&request->second, true);
+		if (diagnostics) {
+			LibNet::TraceHttpGuestEvent("Http2SendRequest", "complete",
+			                            request->second.diagnostic_call_id, request->second.url,
+			                            request->second.send_result,
+			                            request->second.response_body.size());
+		}
 		return request->second.send_result;
 	}
 
 	request->second.send_result = HTTP2_ERROR_TIMEOUT;
+	if (diagnostics) {
+		LibNet::TraceHttpGuestEvent("Http2SendRequest", "complete",
+		                            request->second.diagnostic_call_id, request->second.url,
+		                            request->second.send_result, 0);
+	}
 
 	return request->second.send_result;
 }
@@ -1354,25 +1489,52 @@ static int KYTY_SYSV_ABI Http2SendRequestAsync(int req_id, const void* post_data
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	const bool diagnostics = CrossCreaseOnline::NetworkDiagnosticsEnabled();
+	if (diagnostics) {
+		request->second.diagnostic_call_id = CrossCreaseOnline::NextNetworkDiagnosticCallId();
+		LibNet::TraceHttpGuestEvent("Http2SendRequestAsync", "begin",
+		                            request->second.diagnostic_call_id, request->second.url, 0,
+		                            size);
+	}
 	request->second.async_event = 0;
 	if (!CrossCreaseOnline::Enabled()) { // Faceoff: offline keeps the old answer, no event
 		request->second.send_result  = HTTP2_ERROR_TIMEOUT;
 		request->second.async_result = request->second.send_result;
+		if (diagnostics) {
+			LibNet::TraceHttpGuestEvent("Http2SendRequestAsync", "complete",
+			                            request->second.diagnostic_call_id, request->second.url,
+			                            request->second.send_result, 0);
+		}
 		return 0;
 	}
 	if (kqueue_option != nullptr) {
 		const Http2TriggerUserEventArgs event = *kqueue_option;
 		if (Http2StartExchange(&request->second, post_data, size,
 		                       [event] { Http2TriggerUserEvent(&event); })) {
+			if (diagnostics) {
+				LibNet::TraceHttpGuestEvent("Http2SendRequestAsync", "accepted",
+				                            request->second.diagnostic_call_id,
+				                            request->second.url, 0, size);
+			}
 			return 0;
 		}
 	} else if (Http2StartExchange(&request->second, post_data, size, nullptr)) {
+		if (diagnostics) {
+			LibNet::TraceHttpGuestEvent("Http2SendRequestAsync", "accepted",
+			                            request->second.diagnostic_call_id, request->second.url,
+			                            0, size);
+		}
 		return 0;
 	}
 
 	request->second.send_result  = HTTP2_ERROR_TIMEOUT;
 	request->second.async_result = request->second.send_result;
 	Http2TriggerUserEvent(kqueue_option);
+	if (diagnostics) {
+		LibNet::TraceHttpGuestEvent("Http2SendRequestAsync", "complete",
+		                            request->second.diagnostic_call_id, request->second.url,
+		                            request->second.send_result, 0);
+	}
 
 	return 0;
 }
@@ -1809,7 +1971,22 @@ LIB_VERSION("NpSessionSignaling", 1, "NpSessionSignaling", 1, 1);
 static int KYTY_SYSV_ABI NpSessionSignalingInitialize(void* param) {
 	PRINT_NAME();
 
-	LOGF("\t param = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(param));
+	LOGF("\t param_present = %d\n", param != nullptr ? 1 : 0);
+	if (CrossCreaseOnline::NetworkDiagnosticsEnabled()) {
+		CrossCreaseOnline::NetworkDiagnosticEvent event;
+		event.layer = "guest";
+		event.api = "NpSessionSignalingInitialize";
+		event.phase = "begin";
+		event.call_id = CrossCreaseOnline::NextNetworkDiagnosticCallId();
+		const uint64_t call_id = event.call_id;
+		const uint64_t previous_call_id =
+		    CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(call_id);
+		CrossCreaseOnline::TraceNetworkEvent(event);
+		event.phase = "complete";
+		event.result = 0;
+		CrossCreaseOnline::TraceNetworkEvent(event);
+		CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(previous_call_id);
+	}
 
 	return 0;
 }
@@ -2252,6 +2429,7 @@ struct NpWebApi2Request {
 	std::string method;
 	std::string response;
 	size_t      read_offset = 0;
+	uint64_t    diagnostic_call_id = 0;
 };
 
 static std::map<int64_t, NpWebApi2Request>& NpWebApi2Requests() {
@@ -2331,8 +2509,14 @@ static int KYTY_SYSV_ABI NpWebApi2CreateRequest(int user_context_id, const char*
 	PRINT_NAME();
 
 	LOGF("\t user_context_id   = %d\n", user_context_id);
-	LOGF("\t api_group         = %s\n", api_group != nullptr ? api_group : "(null)");
-	LOGF("\t path              = %s\n", path != nullptr ? path : "(null)");
+	LOGF("\t api_group_tag     = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("webapi2-group", api_group != nullptr ? api_group : "")
+	         : 0);
+	LOGF("\t path_tag          = %u\n",
+	     CrossCreaseOnline::NetworkDiagnosticsEnabled()
+	         ? CrossCreaseOnline::RedactNetworkIdentifier("webapi2-path", path != nullptr ? path : "")
+	         : 0);
 	LOGF("\t method            = %s\n", method != nullptr ? method : "(null)");
 	LOGF("\t content_parameter = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(content_parameter));
@@ -2347,8 +2531,10 @@ static int KYTY_SYSV_ABI NpWebApi2CreateRequest(int user_context_id, const char*
 		request.path                     = (path != nullptr ? path : "");
 		request.method                   = (method != nullptr ? method : "");
 		NpWebApi2Requests()[*request_id] = request;
-		CrossCreaseOnline::Trace("webapi2 create %s %s%s", request.method.c_str(),
-		                         request.api_group.c_str(), request.path.c_str());
+		const std::string route = request.api_group + request.path;
+		CrossCreaseOnline::Trace("webapi2 create method=%s route=%u",
+		                         request.method.c_str(),
+		                         CrossCreaseOnline::RedactNetworkIdentifier("webapi2-route", route));
 	}
 
 	return 0;
@@ -2382,6 +2568,13 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 
 	request->second.response.clear();
 	request->second.read_offset = 0;
+	const bool diagnostics = CrossCreaseOnline::NetworkDiagnosticsEnabled();
+	const std::string route = request->second.api_group + request->second.path;
+	if (diagnostics) {
+		request->second.diagnostic_call_id = CrossCreaseOnline::NextNetworkDiagnosticCallId();
+		LibNet::TraceHttpGuestEvent("NpWebApi2SendRequest", "begin",
+		                    request->second.diagnostic_call_id, route, 0, data_size);
+	}
 
 	// CrossCrease online: answer PSN WebAPI calls from the CrossCrease server's HTTP gateway.
 	if (CrossCreaseOnline::HttpGatewayConfigured()) {
@@ -2390,12 +2583,16 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 		exchange.url    = "https://" + request->second.api_group + ".np.webapi.playstation.net" +
 		               (request->second.path.empty() || request->second.path[0] != '/' ? "/" : "") +
 		               request->second.path;
+		exchange.diagnostic_request_id = request->second.diagnostic_call_id;
 		exchange.headers.emplace_back("X-CrossCrease-Api", "NpWebApi2");
 		if (data != nullptr && data_size != 0) {
 			exchange.body.assign(static_cast<const char*>(data), data_size);
 			exchange.headers.emplace_back("Content-Type", "application/json");
 		}
+		const uint64_t previous_call_id = CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(
+		    request->second.diagnostic_call_id);
 		CrossCreaseOnline::HttpPerform(&exchange);
+		CrossCreaseOnline::SetCurrentNetworkDiagnosticCallId(previous_call_id);
 		if (exchange.error == CrossCreaseOnline::HttpExchange::Error::None) {
 			request->second.response = std::move(exchange.response_body);
 			if (response_info_option != nullptr) {
@@ -2405,6 +2602,11 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 				    response_info_option->error_object_size > 0) {
 					response_info_option->error_object[0] = '\0';
 				}
+			}
+			if (diagnostics) {
+				LibNet::TraceHttpGuestEvent("NpWebApi2SendRequest", "complete",
+				                    request->second.diagnostic_call_id, route, 0,
+				                    request->second.response.size());
 			}
 			return 0;
 		}
@@ -2417,6 +2619,11 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 		    response_info_option->error_object_size > 0) {
 			response_info_option->error_object[0] = '\0';
 		}
+	}
+	if (diagnostics) {
+		LibNet::TraceHttpGuestEvent("NpWebApi2SendRequest", "complete",
+		                    request->second.diagnostic_call_id, route,
+		                    NP_WEBAPI2_ERROR_NOT_SIGNED_IN, 0);
 	}
 
 	return NP_WEBAPI2_ERROR_NOT_SIGNED_IN;
@@ -2464,7 +2671,7 @@ static int KYTY_SYSV_ABI NpWebApi2AddHttpRequestHeader(int64_t request_id, const
 
 	LOGF("\t request_id = %" PRIi64 "\n", request_id);
 	LOGF("\t field_name = %s\n", field_name != nullptr ? field_name : "(null)");
-	LOGF("\t value      = %s\n", value != nullptr ? value : "(null)");
+	LOGF("\t value_length = %zu\n", value != nullptr ? std::strlen(value) : 0u);
 
 	return 0;
 }

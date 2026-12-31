@@ -22,6 +22,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cstdarg>
@@ -29,8 +31,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -65,6 +69,133 @@ std::once_flag g_once;
 Settings       g_settings;
 std::mutex     g_trace_mutex;
 FILE*          g_trace = nullptr;
+
+constexpr uint64_t NETWORK_DIAGNOSTIC_MAX_EVENTS = 65536;
+constexpr uint64_t NETWORK_DIAGNOSTIC_MAX_BYTES  = 16u * 1024u * 1024u;
+
+struct NetworkDiagnosticsState {
+	std::once_flag                 once;
+	std::mutex                     mutex;
+	FILE*                          file = nullptr;
+	std::atomic<bool>              enabled {false};
+	uint64_t                       sequence = 0;
+	uint64_t                       events = 0;
+	uint64_t                       bytes = 0;
+	std::chrono::steady_clock::time_point started;
+	std::string                    run_id;
+	std::string                    role;
+};
+
+NetworkDiagnosticsState g_network_diagnostics;
+std::mutex               g_redaction_mutex;
+std::unordered_map<std::string, uint32_t> g_redacted_identifiers;
+uint32_t g_next_redacted_identifier = 1;
+std::atomic<uint64_t> g_next_network_call_id {1};
+thread_local uint64_t g_current_network_call_id = 0;
+
+struct SavedSocketError {
+	int error_number = errno;
+#if defined(_WIN32)
+	int socket_error = WSAGetLastError();
+#endif
+	~SavedSocketError() {
+		errno = error_number;
+#if defined(_WIN32)
+		WSASetLastError(socket_error);
+#endif
+	}
+};
+
+std::string SafeLabel(const char* value, const char* fallback) {
+	std::string result;
+	if (value == nullptr || value[0] == '\0') {
+		return fallback;
+	}
+
+	for (const unsigned char c: std::string(value)) {
+		if (result.size() == 32) {
+			break;
+		}
+		result.push_back((std::isalnum(c) || c == '_' || c == '-' || c == '.') ? static_cast<char>(c) : '_');
+	}
+	return result.empty() ? fallback : result;
+}
+
+uint32_t HttpRequestTag(const HttpExchange& exchange) {
+	const auto identifier = exchange.diagnostic_request_id != 0
+	                            ? std::to_string(exchange.diagnostic_request_id)
+	                            : exchange.method + " " + exchange.url;
+	return RedactNetworkIdentifier("http-request", identifier);
+}
+
+std::string AddressText(uint32_t address) {
+	char text[INET_ADDRSTRLEN] = {};
+	in_addr in {};
+	std::memcpy(&in, &address, sizeof(in));
+	if (inet_ntop(AF_INET, &in, text, sizeof(text)) == nullptr) {
+		return {};
+	}
+	return text;
+}
+
+void InitializeNetworkDiagnostics() {
+	const char* enabled = std::getenv("CROSSCREASE_NETWORK_DIAGNOSTICS");
+	if (enabled == nullptr || std::strcmp(enabled, "1") != 0) {
+		return;
+	}
+	const char* path = std::getenv("CROSSCREASE_NETWORK_DIAGNOSTICS_FILE");
+	if (path == nullptr || path[0] == '\0') {
+		std::fprintf(stderr,
+		             "CrossCrease network diagnostics: enabled but "
+		             "CROSSCREASE_NETWORK_DIAGNOSTICS_FILE is not set\n");
+		return;
+	}
+	auto& state = g_network_diagnostics;
+	state.file  = std::fopen(path, "ab");
+	if (state.file == nullptr) {
+		std::fprintf(stderr, "CrossCrease network diagnostics: cannot open output file (errno=%d)\n",
+		             errno);
+		return;
+	}
+	std::setvbuf(state.file, nullptr, _IOFBF, 64u * 1024u);
+	state.started = std::chrono::steady_clock::now();
+	state.run_id  = SafeLabel(std::getenv("CROSSCREASE_NETWORK_DIAGNOSTICS_RUN_ID"), "local");
+	state.role    = SafeLabel(std::getenv("CROSSCREASE_NETWORK_DIAGNOSTICS_ROLE"), "unknown");
+	state.enabled = true;
+}
+
+uint64_t WriteNetworkDiagnosticLine(const char* line, size_t size) {
+	auto& state = g_network_diagnostics;
+	if (!state.enabled || state.file == nullptr) {
+		return 0;
+	}
+	if (state.events >= NETWORK_DIAGNOSTIC_MAX_EVENTS ||
+	    state.bytes + size > NETWORK_DIAGNOSTIC_MAX_BYTES) {
+		static constexpr char truncated[] = "{\"event\":\"truncated\",\"reason\":\"diagnostic_limit\"}\n";
+		if (state.bytes + sizeof(truncated) - 1 <= NETWORK_DIAGNOSTIC_MAX_BYTES) {
+			std::fwrite(truncated, 1, sizeof(truncated) - 1, state.file);
+			state.bytes += sizeof(truncated) - 1;
+			std::fflush(state.file);
+		}
+		std::fclose(state.file);
+		state.file    = nullptr;
+		state.enabled = false;
+		return 0;
+	}
+	if (std::fwrite(line, 1, size, state.file) != size) {
+		std::fprintf(stderr, "CrossCrease network diagnostics: write failed (errno=%d)\n", errno);
+		std::fclose(state.file);
+		state.file    = nullptr;
+		state.enabled = false;
+		return 0;
+	}
+	state.bytes += size;
+	state.events++;
+	if ((state.events & 63u) == 0) {
+		std::fflush(state.file);
+	}
+	return state.sequence;
+}
 
 std::string Lower(std::string text) {
 	std::transform(text.begin(), text.end(), text.begin(),
@@ -172,13 +303,12 @@ void LoadConfig() {
 		g_trace = std::fopen(g_settings.trace_file.c_str(), "a");
 	}
 	if (g_trace != nullptr) // Faceoff: else Trace() calls Get() and re-enters call_once (a hang)
-		Trace("config %s: %zu exact hosts, %zu suffix hosts, block_unlisted=%d local=%s online_id=%s "
-	      "http_gateway=%s",
-	      path, g_settings.exact_hosts.size(), g_settings.suffix_hosts.size(),
-	      g_settings.block_unlisted ? 1 : 0,
-	      g_settings.local_address_text.empty() ? "-" : g_settings.local_address_text.c_str(),
-	      g_settings.online_id.empty() ? "-" : g_settings.online_id.c_str(),
-	      g_settings.http_gateway_text.empty() ? "-" : g_settings.http_gateway_text.c_str());
+		Trace("config loaded: %zu exact hosts, %zu suffix hosts, block_unlisted=%d "
+		      "local_configured=%d identity_configured=%d gateway_configured=%d",
+		      g_settings.exact_hosts.size(), g_settings.suffix_hosts.size(),
+		      g_settings.block_unlisted ? 1 : 0, g_settings.local_address != 0 ? 1 : 0,
+		      g_settings.online_id.empty() ? 0 : 1,
+		      g_settings.http_gateway_port != 0 ? 1 : 0);
 }
 
 // Faceoff: a config value of the wrong type (nlohmann throws) fails closed instead of ending the process.
@@ -201,6 +331,94 @@ const Settings& Get() {
 
 bool Enabled() {
 	return Get().enabled;
+}
+
+bool NetworkDiagnosticsEnabled() {
+	[[maybe_unused]] const SavedSocketError saved_error;
+	auto& state = g_network_diagnostics;
+	std::call_once(state.once, InitializeNetworkDiagnostics);
+	return state.enabled;
+}
+
+uint64_t TraceNetworkEvent(const NetworkDiagnosticEvent& event) {
+	[[maybe_unused]] const SavedSocketError saved_error;
+	auto& state = g_network_diagnostics;
+	std::call_once(state.once, InitializeNetworkDiagnostics);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	if (!state.enabled || state.file == nullptr) {
+		return 0;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	const auto monotonic_us =
+	    std::chrono::duration_cast<std::chrono::microseconds>(now - state.started).count();
+	const auto utc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::system_clock::now().time_since_epoch())
+	                        .count();
+	const uint64_t sequence = ++state.sequence;
+	const auto thread_id = static_cast<unsigned long long>(
+	    std::hash<std::thread::id> {}(std::this_thread::get_id()));
+	char line[1536];
+	const int length = std::snprintf(
+	    line, sizeof(line),
+	    "{\"event\":\"network\",\"run\":\"%s\",\"role\":\"%s\",\"seq\":%llu,"
+	    "\"utc_ms\":%lld,\"mono_us\":%llu,\"thread\":%llu,\"layer\":\"%s\",\"api\":\"%s\","
+	    "\"phase\":\"%s\",\"call_id\":%llu,\"socket\":%d,\"family\":%d,"
+	    "\"type\":%d,\"protocol\":%d,\"local_port\":%d,\"peer_port\":%d,"
+	    "\"virtual_port\":%d,\"option_level\":%d,\"option_name\":%d,"
+	    "\"option_length\":%d,\"result\":%lld,\"guest_error\":%d,"
+	    "\"host_error\":%d,\"bytes\":%llu,\"duration_us\":%llu,\"events\":%u,"
+	    "\"session\":%u,\"peer\":%u,\"request\":%u}\n",
+	    state.run_id.c_str(), state.role.c_str(),
+	    static_cast<unsigned long long>(sequence), static_cast<long long>(utc_ms),
+	    static_cast<unsigned long long>(monotonic_us), thread_id,
+	    SafeLabel(event.layer, "guest").c_str(), SafeLabel(event.api, "unknown").c_str(),
+	    SafeLabel(event.phase, "event").c_str(),
+	    static_cast<unsigned long long>(event.call_id), event.socket, event.family, event.type,
+	    event.protocol, event.local_port, event.peer_port, event.virtual_port, event.option_level,
+	    event.option_name, event.option_length, static_cast<long long>(event.result),
+	    event.guest_error, event.host_error, static_cast<unsigned long long>(event.bytes),
+	    static_cast<unsigned long long>(event.duration_us), event.events, event.session_tag,
+	    event.peer_tag, event.request_tag);
+	if (length < 0 || static_cast<size_t>(length) >= sizeof(line)) {
+		std::fprintf(stderr, "CrossCrease network diagnostics: event formatting failed\n");
+		return 0;
+	}
+	return WriteNetworkDiagnosticLine(line, static_cast<size_t>(length));
+}
+
+uint32_t RedactNetworkIdentifier(const char* category, const std::string& value) {
+	[[maybe_unused]] const SavedSocketError saved_error;
+	if (category == nullptr || value.empty()) {
+		return 0;
+	}
+	std::string key(category);
+	key.push_back('\0');
+	key.append(value);
+	std::lock_guard<std::mutex> lock(g_redaction_mutex);
+	const auto found = g_redacted_identifiers.find(key);
+	if (found != g_redacted_identifiers.end()) {
+		return found->second;
+	}
+	if (g_redacted_identifiers.size() >= 512) {
+		return 0;
+	}
+	const uint32_t tag = g_next_redacted_identifier++;
+	g_redacted_identifiers.emplace(std::move(key), tag);
+	return tag;
+}
+
+uint64_t NextNetworkDiagnosticCallId() {
+	return g_next_network_call_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t CurrentNetworkDiagnosticCallId() {
+	return g_current_network_call_id;
+}
+
+uint64_t SetCurrentNetworkDiagnosticCallId(uint64_t call_id) {
+	const uint64_t previous = g_current_network_call_id;
+	g_current_network_call_id = call_id;
+	return previous;
 }
 
 namespace {
@@ -276,7 +494,7 @@ HostResult ResolveHost(const char* hostname, uint32_t* addr) {
 		result = HostResult::Blocked;
 		how    = "blocked (EA/PSN name)";
 	}
-	Trace("dns %s -> %s", hostname, how.c_str());
+	Trace("dns name=%u -> %s", RedactNetworkIdentifier("dns-name", hostname), how.c_str());
 	return result;
 }
 
@@ -320,7 +538,8 @@ uint64_t AccountId(uint64_t fallback) {
 
 bool AuthorizationCode(const char* scope, char* out, size_t size, int* issuer_id) {
 	const auto& s = Get();
-	Trace("npauth authorization code requested scope=%s -> %s", scope != nullptr ? scope : "-",
+	Trace("npauth authorization code requested scope=%u -> %s",
+	      RedactNetworkIdentifier("auth-scope", scope != nullptr ? scope : ""),
 	      s.auth_code.empty() ? "no token configured" : "token issued");
 	if (s.auth_code.empty() || out == nullptr || size == 0) {
 		return false;
@@ -542,19 +761,50 @@ HttpRoute HttpRouteFor(const std::string& url) {
 			if (s.http_gateway_port != 0) {
 				return HttpRoute::Gateway;
 			}
-			Trace("http %s -> host mapped but no http_gateway configured", url.c_str());
+			Trace("http route=%u -> host mapped but no http_gateway configured",
+			      RedactNetworkIdentifier("http-route", url));
 			return HttpRoute::NotHandled;
-		case HostResult::Blocked: Trace("http %s -> blocked", url.c_str()); return HttpRoute::Blocked;
-		default: Trace("http %s -> not handled", url.c_str()); return HttpRoute::NotHandled;
+		case HostResult::Blocked:
+			Trace("http route=%u -> blocked", RedactNetworkIdentifier("http-route", url));
+			return HttpRoute::Blocked;
+		default:
+			Trace("http route=%u -> not handled", RedactNetworkIdentifier("http-route", url));
+			return HttpRoute::NotHandled;
 	}
 }
 
 void HttpPerform(HttpExchange* x) {
 	const auto& s       = Get();
 	const auto  started = std::chrono::steady_clock::now();
+	const bool diagnostics = NetworkDiagnosticsEnabled();
+	if (diagnostics && x->diagnostic_request_id == 0) {
+		static std::atomic<uint64_t> next_request_id {1};
+		x->diagnostic_request_id = next_request_id.fetch_add(1, std::memory_order_relaxed);
+	}
+	const uint32_t request_tag = diagnostics ? HttpRequestTag(*x) : 0;
+	const auto emit_event = [&](const char* phase, int result, uint64_t bytes) {
+		if (!diagnostics) {
+			return;
+		}
+		NetworkDiagnosticEvent event;
+		event.layer = "host";
+		event.api = "HttpGateway";
+		event.phase = phase;
+		event.call_id = x->diagnostic_request_id;
+		event.peer_port = s.http_gateway_port;
+		event.peer_tag = RedactNetworkIdentifier("http-route", x->url);
+		event.result = result;
+		event.bytes = bytes;
+		event.duration_us = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(
+		        std::chrono::steady_clock::now() - started).count());
+		event.request_tag = request_tag;
+		TraceNetworkEvent(event);
+	};
 	ParsedUrl   url;
 	if (!ParseUrl(x->url, &url)) {
 		x->error = HttpExchange::Error::Connect;
+		emit_event("invalid_url", -static_cast<int>(x->error), 0);
 		return;
 	}
 	const bool default_port =
@@ -580,13 +830,20 @@ void HttpPerform(HttpExchange* x) {
 	}
 	request += "Connection: close\r\n\r\n";
 	request += x->body;
-	Trace("http %s %s -> gateway %s (headers:%s; body %zu bytes)", x->method.c_str(), x->url.c_str(),
-	      s.http_gateway_text.c_str(), traced_headers.c_str(), x->body.size());
+	const auto gateway_tag = RedactNetworkIdentifier("http-gateway", AddressText(s.http_gateway_addr));
+	Trace("http method=%s route=%u -> gateway=%u:%u (headers:%s; body %zu bytes)",
+	      SafeLabel(x->method.c_str(), "unknown").c_str(),
+	      RedactNetworkIdentifier("http-route", x->url), gateway_tag,
+	      static_cast<unsigned>(s.http_gateway_port), traced_headers.c_str(), x->body.size());
+	emit_event("begin", 0, request.size());
 
 	const Socket sock = ConnectTo(s.http_gateway_addr, s.http_gateway_port, x->connect_timeout_ms);
 	if (sock == INVALID_SOCKET_) {
 		x->error = HttpExchange::Error::Connect;
-		Trace("http %s %s <- gateway connect failed", x->method.c_str(), x->url.c_str());
+		Trace("http method=%s route=%u <- gateway connect failed",
+		      SafeLabel(x->method.c_str(), "unknown").c_str(),
+		      RedactNetworkIdentifier("http-route", x->url));
+		emit_event("connect_failed", -static_cast<int>(x->error), 0);
 		return;
 	}
 	SetTimeouts(sock, x->recv_timeout_ms);
@@ -606,7 +863,10 @@ void HttpPerform(HttpExchange* x) {
 	const auto header_end = raw.find("\r\n\r\n");
 	if (raw.compare(0, 5, "HTTP/") != 0 || header_end == std::string::npos) {
 		x->error = raw.empty() ? HttpExchange::Error::Io : HttpExchange::Error::BadResponse;
-		Trace("http %s %s <- no valid response (%zu bytes)", x->method.c_str(), x->url.c_str(), raw.size());
+		Trace("http method=%s route=%u <- no valid response (%zu bytes)",
+		      SafeLabel(x->method.c_str(), "unknown").c_str(),
+		      RedactNetworkIdentifier("http-route", x->url), raw.size());
+		emit_event("bad_response", -static_cast<int>(x->error), raw.size());
 		return;
 	}
 	const std::string head  = raw.substr(0, header_end + 2);
@@ -640,8 +900,14 @@ void HttpPerform(HttpExchange* x) {
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 	                    std::chrono::steady_clock::now() - started)
 	                    .count();
-	Trace("http %s %s <- %d, %zu bytes, %lld ms", x->method.c_str(), x->url.c_str(), x->status,
-	      x->response_body.size(), static_cast<long long>(ms));
+	Trace("http method=%s route=%u <- status=%d, %zu bytes, %lld ms",
+	      SafeLabel(x->method.c_str(), "unknown").c_str(),
+	      RedactNetworkIdentifier("http-route", x->url), x->status, x->response_body.size(),
+	      static_cast<long long>(ms));
+	emit_event("complete", x->error == HttpExchange::Error::None
+	                           ? x->status
+	                           : -static_cast<int>(x->error),
+	          x->response_body.size());
 }
 
 void Trace(const char* format, ...) {
@@ -699,8 +965,12 @@ void TraceSockaddr(const char* what, int guest_socket, const void* host_sockaddr
 		return;
 	}
 	char text[INET_ADDRSTRLEN] = {};
-	inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text));
-	Trace("%s s=%d %s:%u", what, guest_socket, text, static_cast<unsigned>(ntohs(in->sin_port)));
+	if (inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text)) == nullptr) {
+		return;
+	}
+	Trace("%s s=%d endpoint=%u:%u", what, guest_socket,
+	      RedactNetworkIdentifier("socket-address", text),
+	      static_cast<unsigned>(ntohs(in->sin_port)));
 }
 
 namespace {

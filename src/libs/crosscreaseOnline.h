@@ -62,6 +62,7 @@ struct HttpExchange {
 	std::string                                      url; // absolute: scheme://host[:port]/path
 	std::vector<std::pair<std::string, std::string>> headers;
 	std::string                                      body;
+	uint64_t                                         diagnostic_request_id = 0;
 	uint32_t                                         connect_timeout_ms = 10000;
 	uint32_t                                         recv_timeout_ms    = 30000;
 	// Response
@@ -88,6 +89,39 @@ void TraceIo(bool send, int guest_socket, const void* data, int64_t result, int 
 void TraceClosed(int guest_socket);
 // Records the first calls of each HLE function (library::module::function) in the trace.
 void TraceCall(const char* library, const char* module, const char* function);
+
+struct NetworkDiagnosticEvent {
+	const char* layer = "guest";
+	const char* api   = "";
+	const char* phase = "event";
+	uint64_t    call_id = 0;
+	int         socket = -1;
+	int         family = -1;
+	int         type = -1;
+	int         protocol = -1;
+	int         local_port = -1;
+	int         peer_port = -1;
+	int         virtual_port = -1;
+	int         option_level = -1;
+	int         option_name = -1;
+	int         option_length = -1;
+	int64_t     result = 0;
+	int         guest_error = 0;
+	int         host_error = 0;
+	uint64_t    bytes = 0;
+	uint64_t    duration_us = 0;
+	uint32_t    events = 0;
+	uint32_t    session_tag = 0;
+	uint32_t    peer_tag = 0;
+	uint32_t    request_tag = 0;
+};
+
+bool     NetworkDiagnosticsEnabled();
+uint64_t TraceNetworkEvent(const NetworkDiagnosticEvent& event);
+uint32_t RedactNetworkIdentifier(const char* category, const std::string& value);
+uint64_t NextNetworkDiagnosticCallId();
+uint64_t CurrentNetworkDiagnosticCallId();
+uint64_t SetCurrentNetworkDiagnosticCallId(uint64_t call_id);
 
 } // namespace Libs::CrossCreaseOnline
 
